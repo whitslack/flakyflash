@@ -20,6 +20,7 @@
 #include "common/fd.h"
 #include "common/format.h"
 #include "common/narrow.h"
+#include "common/page_align.h"
 #include "common/uuid.h"
 
 #include "exfat.h"
@@ -223,16 +224,6 @@ static size_t _pure count_flipped_bits(const void *buf1, const void *buf2, size_
 			});
 }
 
-static DynamicBuffer make_aligned_buffer(size_t alignment, size_t size) {
-	assert(size % alignment == 0);
-	DynamicBuffer buf;
-	if (!(buf.bptr = static_cast<std::byte *>(std::aligned_alloc(alignment, size)))) {
-		throw std::bad_alloc();
-	}
-	buf.eptr = (buf.pptr = buf.gptr = buf.bptr) + size;
-	return buf;
-}
-
 enum class Action {
 	READ, REREAD, ZEROOUT, READZEROS, F3WRITE, F3READ, SECDISCARD, DISCARD, TRASH, BAD, FREE, LIST
 };
@@ -393,11 +384,6 @@ int main(int argc, char *argv[]) {
 		free_clusters_option.args.back().drop_destructive_actions(free_clusters_option.long_form);
 	}
 
-	auto const page_size = sysconf(_SC_PAGE_SIZE);
-	if (page_size < 0) {
-		throw std::system_error(errno, std::system_category(), "sysconf(_SC_PAGE_SIZE)");
-	}
-
 	FileDescriptor fd(argv[1], (dry_run_option ? O_RDONLY : O_RDWR) | O_EXCL | O_DIRECT | O_CLOEXEC);
 
 	auto const bs = new(std::align_val_t(page_size)) struct BootSector;
@@ -407,43 +393,49 @@ int main(int argc, char *argv[]) {
 	unsigned bytes_per_logical_sector_shift, bytes_per_logical_sector, logical_sectors_per_cluster_shift, fats;
 	const struct BootSector::BPB *bpb = nullptr;
 	const struct BootSector::FAT32Params *fat32 = nullptr;
-	struct exfat::BootSector *exfat = nullptr;
-	if (bs->boot_sector_signature[0] != static_cast<std::byte>(0x55) ||
-		bs->boot_sector_signature[1] != static_cast<std::byte>(0xAA) ||
-		std::memcmp(bs->oem_name, "NTFS    ", 8) == 0 ||
-		(std::memcmp(bs->oem_name, "EXFAT   ", 8) == 0 ?
-			(exfat = reinterpret_cast<struct exfat::BootSector *>(bs),
-			std::any_of(std::begin(exfat->must_be_zero), std::end(exfat->must_be_zero), std::identity { }) ||
-			(bytes_per_logical_sector_shift = exfat->bytes_per_logical_sector_shift) < 9 ||
-			bytes_per_logical_sector_shift > 12 ||
-			(logical_sectors_per_cluster_shift = exfat->logical_sectors_per_cluster_shift) > 25 - bytes_per_logical_sector_shift ||
-			(fats = exfat->fats) < 1 || fats > 2 ||
-			(total_logical_sectors = exfat->total_logical_sectors) < UINT64_C(1) << 20 - bytes_per_logical_sector_shift ||
-			(reserved_logical_sectors = exfat->reserved_logical_sectors) < 24 ||
-			(logical_sectors_per_fat = exfat->logical_sectors_per_fat) < (uint64_t { exfat->total_data_clusters } + 2) * sizeof(uint32_t) + (bytes_per_logical_sector = 1u << bytes_per_logical_sector_shift) - 1 >> bytes_per_logical_sector_shift ||
-			exfat->data_start_lsn < reserved_logical_sectors + uint64_t { logical_sectors_per_fat } * fats ||
-			letoh(exfat->total_data_clusters) != std::min(total_logical_sectors - exfat->data_start_lsn >> logical_sectors_per_cluster_shift, (UINT64_C(1) << 32) - 11) ||
-			exfat->root_dir_start_cluster < 2 ||
-			exfat->root_dir_start_cluster > exfat->total_data_clusters + 1 ||
-			exfat->version < 0x0100 ||
-			exfat->version >> 8 > 99 ||
-			(exfat->version & 0xFF) > 99 ||
-			exfat->percent_in_use > 100 && exfat->percent_in_use != 0xFF)
-		:	(bpb = &bs->bpb,
-			(bytes_per_logical_sector = bpb->bytes_per_logical_sector) == 0 ||
+	exfat::FileSystem *exfat = nullptr;
+	try {
+		if (bs->boot_sector_signature[0] != static_cast<std::byte>(0x55) ||
+			bs->boot_sector_signature[1] != static_cast<std::byte>(0xAA))
+		{
+			throw std::runtime_error("invalid BootSignature");
+		}
+		if (std::memcmp(bs->oem_name, "NTFS    ", 8) == 0) {
+			throw std::runtime_error("file system is NTFS");
+		}
+		if (std::memcmp(bs->oem_name, "EXFAT   ", 8) == 0) {
+			auto flags = fd.fcntl(F_GETFL);
+			fd.fcntl(F_SETFL, flags & ~O_DIRECT);
+			exfat = new exfat::FileSystem(fd.dup());
+			fd.fcntl(F_SETFL, flags);
+			auto const &bs = exfat->boot_sector();
+			total_logical_sectors = +bs.total_logical_sectors;
+			reserved_logical_sectors = +bs.reserved_logical_sectors;
+			logical_sectors_per_fat = +bs.logical_sectors_per_fat;
+			bytes_per_logical_sector_shift = bs.bytes_per_logical_sector_shift;
+			bytes_per_logical_sector = 1u << bytes_per_logical_sector_shift;
+			logical_sectors_per_cluster_shift = bs.logical_sectors_per_cluster_shift;
+			fats = bs.fats;
+		}
+		else if (bpb = &bs->bpb,
+			(bytes_per_logical_sector = +bpb->bytes_per_logical_sector) == 0 ||
 			bytes_per_logical_sector != 1u << (bytes_per_logical_sector_shift = std::bit_width(bytes_per_logical_sector) - 1) ||
 			bpb->logical_sectors_per_cluster == 0 ||
 			bpb->logical_sectors_per_cluster != 1u << (logical_sectors_per_cluster_shift = std::bit_width(bpb->logical_sectors_per_cluster) - 1) ||
-			(reserved_logical_sectors = bpb->reserved_logical_sectors) == 0 ||
+			(reserved_logical_sectors = +bpb->reserved_logical_sectors) == 0 ||
 			(fats = bpb->fats) == 0 ||
 			static_cast<uint8_t>(bpb->media_descriptor) < 0xF8 &&
 				bpb->media_descriptor != static_cast<std::byte>(0xF0) ||
-			(total_logical_sectors = bpb->old_total_logical_sectors) == 0 &&
-				(total_logical_sectors = bpb->total_logical_sectors) == 0 ||
-			(logical_sectors_per_fat = bpb->logical_sectors_per_fat) == 0 &&
-				(logical_sectors_per_fat = (fat32 = &bs->fat32)->logical_sectors_per_fat) == 0)))
-	{
-		std::clog << argv[1] << ": device does not contain a FAT or exFAT file system" << std::endl;
+			(total_logical_sectors = +bpb->old_total_logical_sectors) == 0 &&
+				(total_logical_sectors = +bpb->total_logical_sectors) == 0 ||
+			(logical_sectors_per_fat = +bpb->logical_sectors_per_fat) == 0 &&
+				(logical_sectors_per_fat = +(fat32 = &bs->fat32)->logical_sectors_per_fat) == 0)
+		{
+			throw std::runtime_error("invalid FAT boot parameter block");
+		}
+	}
+	catch (const std::runtime_error &e) {
+		std::clog << argv[1] << ": device does not contain a FAT or exFAT file system: " << e.what() << std::endl;
 		return EX_DATAERR;
 	}
 	uint32_t data_start_lsn, total_data_clusters;
@@ -452,36 +444,19 @@ int main(int argc, char *argv[]) {
 	unsigned active_fat = 0;
 	const struct BootSector::EBPB *ebpb = nullptr;
 	if (exfat) {
-		if (exfat->version >> 8 != 1) {
-			std::clog << argv[1] << ": device contains unsupported exFAT revision " << fat_version(exfat->version) << std::endl;
-			return EX_DATAERR;
-		}
-		{
-			size_t boot_region_size = size_t(12) << bytes_per_logical_sector_shift;
-			const std::unique_ptr<std::byte[]> boot_region { new(std::align_val_t(page_size)) std::byte[boot_region_size] };
-			fd.pread_fully(boot_region.get(), boot_region_size, 0);
-			uint32_t checksum = exfat::checksum(uint32_t { }, boot_region.get(), boot_region.get() + offsetof(struct exfat::BootSector, volume_flags));
-			checksum = exfat::checksum(checksum, boot_region.get() + offsetof(struct exfat::BootSector, bytes_per_logical_sector_shift), boot_region.get() + offsetof(struct exfat::BootSector, percent_in_use));
-			checksum = exfat::checksum(checksum, boot_region.get() + offsetof(struct exfat::BootSector, reserved), boot_region.get() + boot_region_size - bytes_per_logical_sector);
-			if (std::any_of(reinterpret_cast<le<uint32_t> *>(boot_region.get() + boot_region_size - bytes_per_logical_sector), reinterpret_cast<le<uint32_t> *>(boot_region.get() + boot_region_size), [checksum_le = htole(checksum)](le<uint32_t> word) noexcept {
-				return word != checksum_le;
-			})) {
-				std::clog << argv[1] << ": exFAT main boot region checksum is incorrect" << std::endl;
-				return EX_DATAERR;
-			}
-		}
-		active_fat = +(exfat->volume_flags & exfat::VolumeFlags::ACTIVE_FAT) ? 1 : 0;
-		data_start_lsn = exfat->data_start_lsn;
-		total_data_clusters = exfat->total_data_clusters;
+		auto const &bs = exfat->boot_sector();
+		active_fat = !!(bs.volume_flags & exfat::VolumeFlags::ACTIVE_FAT) ? 1 : 0;
+		data_start_lsn = +bs.data_start_lsn;
+		total_data_clusters = +bs.total_data_clusters;
 	}
 	else {
 		if (fat32) {
 			if (fat32->version != uint16_t(0)) {
-				std::clog << argv[1] << ": device contains unsupported FAT32 version " << fat_version(fat32->version) << std::endl;
+				std::clog << argv[1] << ": device contains unsupported FAT32 version " << fat_version(+fat32->version) << std::endl;
 				return EX_DATAERR;
 			}
 			if (fat32->mirroring_flags & 0x80) {
-				active_fat = fat32->mirroring_flags & 0xF;
+				active_fat = +fat32->mirroring_flags & 0xF;
 			}
 			ebpb = &fat32->ebpb;
 		}
@@ -493,7 +468,7 @@ int main(int argc, char *argv[]) {
 		{
 			ebpb = nullptr;
 		}
-		data_start_lsn = reserved_logical_sectors + fats * logical_sectors_per_fat + (bpb->root_dir_entries * 32 + bytes_per_logical_sector - 1 >> bytes_per_logical_sector_shift);
+		data_start_lsn = reserved_logical_sectors + fats * logical_sectors_per_fat + (+bpb->root_dir_entries * 32 + bytes_per_logical_sector - 1 >> bytes_per_logical_sector_shift);
 		total_data_clusters = static_cast<uint32_t>(total_logical_sectors - data_start_lsn >> logical_sectors_per_cluster_shift);
 	}
 	if (active_fat >= fats) {
@@ -502,32 +477,33 @@ int main(int argc, char *argv[]) {
 	}
 	if (verbose_option) {
 		if (exfat) {
+			auto const &bs = exfat->boot_sector();
 			std::clog <<
-					"exfat.jump_instruction = " << exfat->jump_instruction << "\n"
-					"exfat.file_system_name = " << std::quoted(std::string_view { exfat->file_system_name, sizeof exfat->file_system_name }) << "\n"
-					"exfat.hidden_sectors = " << +exfat->hidden_sectors << "\n"
-					"exfat.total_logical_sectors = " << +exfat->total_logical_sectors <<
-						" (" << byte_count(uintmax_t { exfat->total_logical_sectors } << bytes_per_logical_sector_shift) << ")\n"
-					"exfat.reserved_logical_sectors = " << +exfat->reserved_logical_sectors <<
-						" (" << byte_count(uintmax_t { exfat->reserved_logical_sectors } << bytes_per_logical_sector_shift) << ")\n"
-					"exfat.logical_sectors_per_fat = " << +exfat->logical_sectors_per_fat <<
-						" (" << byte_count(uintmax_t { exfat->logical_sectors_per_fat } << bytes_per_logical_sector_shift) << ")\n"
-					"exfat.data_start_lsn = " << +exfat->data_start_lsn <<
-						" (" << byte_count(uintmax_t { exfat->data_start_lsn } << bytes_per_logical_sector_shift) << ")\n"
-					"exfat.total_data_clusters = " << +exfat->total_data_clusters <<
-						" (" << byte_count(uintmax_t { exfat->total_data_clusters } << cluster_shift) << ")\n"
-					"exfat.root_dir_start_cluster = " << +exfat->root_dir_start_cluster << "\n"
-					"exfat.volume_id = " << std::hex << +exfat->volume_id << std::dec << "\n"
-					"exfat.version = " << fat_version(exfat->version) << "\n"
-					"exfat.volume_flags = " << exfat_volume_flags(exfat->volume_flags) << "\n"
+					"exfat.jump_instruction = " << bs.jump_instruction << "\n"
+					"exfat.file_system_name = " << std::quoted(std::string_view { bs.file_system_name, sizeof bs.file_system_name }) << "\n"
+					"exfat.hidden_sectors = " << +bs.hidden_sectors << "\n"
+					"exfat.total_logical_sectors = " << total_logical_sectors <<
+						" (" << byte_count(uintmax_t { total_logical_sectors } << bytes_per_logical_sector_shift) << ")\n"
+					"exfat.reserved_logical_sectors = " << reserved_logical_sectors <<
+						" (" << byte_count(uintmax_t { reserved_logical_sectors } << bytes_per_logical_sector_shift) << ")\n"
+					"exfat.logical_sectors_per_fat = " << logical_sectors_per_fat <<
+						" (" << byte_count(uintmax_t { logical_sectors_per_fat } << bytes_per_logical_sector_shift) << ")\n"
+					"exfat.data_start_lsn = " << data_start_lsn <<
+						" (" << byte_count(uintmax_t { data_start_lsn } << bytes_per_logical_sector_shift) << ")\n"
+					"exfat.total_data_clusters = " << total_data_clusters <<
+						" (" << byte_count(uintmax_t { total_data_clusters } << cluster_shift) << ")\n"
+					"exfat.root_dir_start_cluster = " << +bs.root_dir_start_cluster << "\n"
+					"exfat.volume_id = " << std::hex << +bs.volume_id << std::dec << "\n"
+					"exfat.version = " << fat_version(+bs.version) << "\n"
+					"exfat.volume_flags = " << exfat_volume_flags(+bs.volume_flags) << "\n"
 					"exfat.bytes_per_logical_sector_shift = " << bytes_per_logical_sector_shift <<
 						" (" << byte_count(bytes_per_logical_sector) << ")\n"
 					"exfat.logical_sectors_per_cluster_shift = " << logical_sectors_per_cluster_shift <<
 						" (" << byte_count(cluster_size) << ")\n"
-					"exfat.fats = " << +exfat->fats << "\n"
-					"exfat.physical_drive_number = " << +exfat->physical_drive_number << "\n"
-					"exfat.percent_in_use = " << (exfat->percent_in_use == 0xFF ? std::hex : std::dec) << +exfat->percent_in_use << std::dec << "\n"
-					"exfat.boot_sector_signature = " << exfat->boot_sector_signature << '\n';
+					"exfat.fats = " << +bs.fats << "\n"
+					"exfat.physical_drive_number = " << +bs.physical_drive_number << "\n"
+					"exfat.percent_in_use = " << (bs.percent_in_use == 0xFF ? std::hex : std::dec) << +bs.percent_in_use << std::dec << "\n"
+					"exfat.boot_sector_signature = " << bs.boot_sector_signature << '\n';
 		}
 		else {
 			std::clog <<
@@ -537,28 +513,28 @@ int main(int argc, char *argv[]) {
 					"bpb.logical_sectors_per_cluster = " << +bpb->logical_sectors_per_cluster <<
 						" (" << byte_count(bpb->logical_sectors_per_cluster << bytes_per_logical_sector_shift) << ")\n"
 					"bpb.reserved_logical_sectors = " << +bpb->reserved_logical_sectors <<
-						" (" << byte_count(bpb->reserved_logical_sectors << bytes_per_logical_sector_shift) << ")\n"
+						" (" << byte_count(+bpb->reserved_logical_sectors << bytes_per_logical_sector_shift) << ")\n"
 					"bpb.fats = " << +bpb->fats << "\n"
 					"bpb.root_dir_entries = " << +bpb->root_dir_entries << "\n"
 					"bpb.old_total_logical_sectors = " << +bpb->old_total_logical_sectors <<
-						" (" << byte_count(bpb->old_total_logical_sectors << bytes_per_logical_sector_shift) << ")\n"
+						" (" << byte_count(+bpb->old_total_logical_sectors << bytes_per_logical_sector_shift) << ")\n"
 					"bpb.media_descriptor = " << bpb->media_descriptor << "\n"
 					"bpb.logical_sectors_per_fat = " << +bpb->logical_sectors_per_fat <<
-						" (" << byte_count(bpb->logical_sectors_per_fat << bytes_per_logical_sector_shift) << ")\n"
+						" (" << byte_count(+bpb->logical_sectors_per_fat << bytes_per_logical_sector_shift) << ")\n"
 					"bpb.physical_sectors_per_track = " << +bpb->physical_sectors_per_track << "\n"
 					"bpb.heads = " << +bpb->heads << '\n';
 			if (bpb->old_total_logical_sectors == uint16_t(0)) {
 				std::clog <<
 						"bpb.hidden_sectors = " << +bpb->hidden_sectors << "\n"
 						"bpb.total_logical_sectors = " << +bpb->total_logical_sectors <<
-							" (" << byte_count(uintmax_t { bpb->total_logical_sectors } << bytes_per_logical_sector_shift) << ")\n";
+							" (" << byte_count(uintmax_t { +bpb->total_logical_sectors } << bytes_per_logical_sector_shift) << ")\n";
 			}
 			if (fat32) {
 				std::clog <<
 						"fat32.logical_sectors_per_fat = " << +fat32->logical_sectors_per_fat <<
-							" (" << byte_count(uintmax_t { fat32->logical_sectors_per_fat } << bytes_per_logical_sector_shift) << ")\n"
+							" (" << byte_count(uintmax_t { +fat32->logical_sectors_per_fat } << bytes_per_logical_sector_shift) << ")\n"
 						"fat32.mirroring_flags = " << std::hex << +fat32->mirroring_flags << std::dec << "\n"
-						"fat32.version = " << fat_version(fat32->version) << "\n"
+						"fat32.version = " << fat_version(+fat32->version) << "\n"
 						"fat32.root_dir_start_cluster = " << +fat32->root_dir_start_cluster << "\n"
 						"fat32.fs_info_lsn = " << +fat32->fs_info_lsn << "\n"
 						"fat32.boot_sector_backup_lsn = " << +fat32->boot_sector_backup_lsn << "\n"
@@ -601,7 +577,7 @@ int main(int argc, char *argv[]) {
 					return 0xFFFFFFFF; // cluster is in use, irrespective of stale entry in FAT
 				}
 			}
-			return static_cast<const le<uint32_t> *>(fat)[cluster];
+			return +static_cast<const le<uint32_t> *>(fat)[cluster];
 		};
 		put_fat_entry = [&bitmap](void *fat, uint32_t cluster, uint32_t next) {
 			if (cluster >= 2) {
@@ -652,7 +628,7 @@ int main(int argc, char *argv[]) {
 		}
 		else if (total_data_clusters < 65525) {
 			get_fat_entry = [](const void *fat, uint32_t cluster) noexcept -> uint32_t {
-				return static_cast<const le<uint16_t> *>(fat)[cluster];
+				return +static_cast<const le<uint16_t> *>(fat)[cluster];
 			};
 			put_fat_entry = [](void *fat, uint32_t cluster, uint32_t next) {
 				if (next > 0xFFFF) {
@@ -667,14 +643,14 @@ int main(int argc, char *argv[]) {
 		}
 		else {
 			get_fat_entry = [](const void *fat, uint32_t cluster) noexcept -> uint32_t {
-				return static_cast<const le<uint32_t> *>(fat)[cluster] & 0x0FFFFFFF;
+				return +static_cast<const le<uint32_t> *>(fat)[cluster] & 0x0FFFFFFF;
 			};
 			put_fat_entry = [](void *fat, uint32_t cluster, uint32_t next) {
 				if (next > 0x0FFFFFFF) {
 					throw std::out_of_range("illegal cluster number");
 				}
 				auto &entry = static_cast<le<uint32_t> *>(fat)[cluster];
-				entry = entry & ~0x0FFFFFFF | next;
+				entry = +entry & ~0x0FFFFFFF | next;
 			};
 			expected_fat_id = 0x0FFFFF00 | static_cast<uint8_t>(bpb->media_descriptor);
 			bad_cluster = 0x0FFFFFF7;
@@ -694,7 +670,7 @@ int main(int argc, char *argv[]) {
 	struct FSInfoSector *fs_info = nullptr;
 	if (fat32 && fat32->fs_info_lsn != uint16_t(0) && fat32->fs_info_lsn != uint16_t(0xFFFF)) {
 		fs_info = new(std::align_val_t(page_size)) struct FSInfoSector;
-		fd.pread_fully(fs_info, sizeof *fs_info, fat32->fs_info_lsn << bytes_per_logical_sector_shift);
+		fd.pread_fully(fs_info, sizeof *fs_info, +fat32->fs_info_lsn << bytes_per_logical_sector_shift);
 		if (std::memcmp(fs_info->fs_info_sector_signature1, "RRaA", 4) != 0 ||
 			std::memcmp(fs_info->fs_info_sector_signature2, "rrAa", 4) != 0 ||
 			std::memcmp(fs_info->fs_info_sector_signature3, "\0\0\x55\xAA", 4) != 0)
@@ -709,7 +685,7 @@ int main(int argc, char *argv[]) {
 			}
 			else {
 				std::clog << +fs_info->last_known_free_data_clusters <<
-						" (" << byte_count(uintmax_t { fs_info->last_known_free_data_clusters } << cluster_shift) << ')';
+						" (" << byte_count(uintmax_t { +fs_info->last_known_free_data_clusters } << cluster_shift) << ')';
 			}
 			std::clog << "\n"
 					"fs_info.most_recently_allocated_data_cluster = " << (fs_info->most_recently_allocated_data_cluster == 0xFFFFFFFF ? std::hex : std::dec) << +fs_info->most_recently_allocated_data_cluster << std::dec << '\n';
@@ -725,9 +701,9 @@ int main(int argc, char *argv[]) {
 	}
 	if (exfat) {
 		const size_t buffer_size = std::max<size_t>(page_size, cluster_size);
-		exfat::ClusterChainIO input(fd, *exfat, reinterpret_cast<const le<uint32_t> *>(fat), exfat->root_dir_start_cluster);
+		exfat::ClusterChainIO input(*exfat, +exfat->boot_sector().root_dir_start_cluster);
 		InputSource source(input);
-		exfat::Directory root(source, make_aligned_buffer(page_size, buffer_size));
+		exfat::Directory root(source, page_aligned_buffer(buffer_size));
 		while (auto entry = root.next_entry()) {
 			switch (entry->generic.entry_type) {
 				case exfat::ALLOC_BITMAP: {
@@ -739,15 +715,15 @@ int main(int argc, char *argv[]) {
 								"alloc_bitmap[" << bitmap_id << "].data_length = " << +ab.data_length <<
 									" (" << byte_count(+ab.data_length) << ")\n";
 					}
-					auto const expected_size = (exfat->total_data_clusters + 7) / 8;
+					auto const expected_size = (total_data_clusters + 7) / 8;
 					if (+ab.data_length != expected_size) {
-						std::clog << argv[1] << ": exFAT allocation bitmap has size " << +ab.data_length << " (" << byte_count(ab.data_length) << ") but should have size " << expected_size << " (" << byte_count(expected_size) << ") for total_data_clusters=" << +exfat->total_data_clusters << std::endl;
+						std::clog << argv[1] << ": exFAT allocation bitmap has size " << +ab.data_length << " (" << byte_count(+ab.data_length) << ") but should have size " << expected_size << " (" << byte_count(expected_size) << ") for total_data_clusters=" << total_data_clusters << std::endl;
 						return EX_DATAERR;
 					}
 					if (bitmap_id == active_fat) {
 						bitmap_size = narrow_check<size_t>(expected_size + cluster_size - 1) & ~(cluster_size - 1);
 						bitmap.reset(new(std::align_val_t(page_size)) std::byte[bitmap_size]);
-						exfat::ClusterChainIO(fd, *exfat, reinterpret_cast<const le<uint32_t> *>(fat), bitmap_first_cluster = ab.first_cluster).read_fully(bitmap.get(), bitmap_size);
+						exfat::ClusterChainIO(*exfat, bitmap_first_cluster = +ab.first_cluster).read_fully(bitmap.get(), bitmap_size);
 					}
 					break;
 				}
@@ -986,7 +962,7 @@ restart_action:
 					for (uint32_t cluster = from_cluster, o = 0; cluster < to_cluster; ++cluster, o += cluster_size) {
 						if (get_fat_entry(fat, cluster) != 1 && (f3_fill(buf2 + o, cluster_size, offset + o), std::memcmp(buf1 + o, buf2 + o, cluster_size) != 0)) {
 							if (count_flipped_bits(buf1 + o, buf2 + o, cluster_size) > cluster_size) {
-								if (off_t found_offset = static_cast<off_t>(*reinterpret_cast<le<uint64_t> *>(buf1 + o));
+								if (off_t found_offset = static_cast<off_t>(+*reinterpret_cast<le<uint64_t> *>(buf1 + o));
 									found_offset != offset + o && (f3_fill(buf2 + o, cluster_size, found_offset), std::memcmp(buf1 + o, buf2 + o, cluster_size) == 0))
 								{
 									++misplaced;
@@ -1077,23 +1053,24 @@ next_chunk:
 		std::clog << "writing modified FAT";
 		if (exfat) {
 			std::clog << " and allocation bitmap... " << std::flush;
-			auto saved_volume_flags = exfat->volume_flags;
+			auto bs = exfat->boot_sector();
+			auto saved_volume_flags = bs.volume_flags;
 			static_assert(std::is_same_v<decltype(saved_volume_flags), le<exfat::VolumeFlags>>);
-			if ((exfat->volume_flags & (exfat::VolumeFlags::VOLUME_DIRTY | exfat::VolumeFlags::CLEAR_TO_ZERO)) != exfat::VolumeFlags::VOLUME_DIRTY) {
-				exfat->volume_flags &= ~exfat::VolumeFlags::CLEAR_TO_ZERO;
-				saved_volume_flags = exfat->volume_flags;
-				exfat->volume_flags |= exfat::VolumeFlags::VOLUME_DIRTY;
-				fd.pwrite_fully(exfat, sizeof *exfat, 0);
+			if ((bs.volume_flags & (exfat::VolumeFlags::VOLUME_DIRTY | exfat::VolumeFlags::CLEAR_TO_ZERO)) != exfat::VolumeFlags::VOLUME_DIRTY) {
+				bs.volume_flags &= ~exfat::VolumeFlags::CLEAR_TO_ZERO;
+				saved_volume_flags = bs.volume_flags;
+				bs.volume_flags |= exfat::VolumeFlags::VOLUME_DIRTY;
+				fd.pwrite_fully(&bs, sizeof bs, 0);
 			}
 			fd.pwrite_fully(fat, fat_size, (reserved_logical_sectors << bytes_per_logical_sector_shift) + active_fat * fat_size);
-			exfat::ClusterChainIO(fd, *exfat, reinterpret_cast<const le<uint32_t> *>(fat), bitmap_first_cluster).write_fully(bitmap.get(), bitmap_size);
+			exfat::ClusterChainIO(*exfat, bitmap_first_cluster).write_fully(bitmap.get(), bitmap_size);
 			if (auto percent_in_use = static_cast<unsigned>((total_data_clusters - (free_clusters - marked_bad + marked_free)) * UINT64_C(100) / total_data_clusters);
 				!(saved_volume_flags & exfat::VolumeFlags::VOLUME_DIRTY) ||
-				exfat->percent_in_use != percent_in_use)
+				bs.percent_in_use != percent_in_use)
 			{
-				exfat->volume_flags = saved_volume_flags;
-				exfat->percent_in_use = static_cast<uint8_t>(percent_in_use);
-				fd.pwrite_fully(exfat, sizeof *exfat, 0);
+				bs.volume_flags = saved_volume_flags;
+				bs.percent_in_use = static_cast<uint8_t>(percent_in_use);
+				fd.pwrite_fully(&bs, sizeof bs, 0);
 			}
 		}
 		else {
@@ -1103,7 +1080,7 @@ next_chunk:
 			}
 			if (fs_info && marked_bad != marked_free) {
 				fs_info->last_known_free_data_clusters = free_clusters - marked_bad + marked_free;
-				fd.pwrite_fully(fs_info, sizeof *fs_info, fat32->fs_info_lsn << bytes_per_logical_sector_shift);
+				fd.pwrite_fully(fs_info, sizeof *fs_info, +fat32->fs_info_lsn << bytes_per_logical_sector_shift);
 			}
 		}
 		std::clog << "done." << std::endl;

@@ -1,13 +1,16 @@
 #include <array>
-#include <bit>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "common/buffer.h"
 #include "common/compiler.h"
 #include "common/endian.h"
 #include "common/enumflags.h"
 #include "common/fd.h"
+#include "common/functional.h"
+#include "common/interval_light.h"
 #include "common/io.h"
 
 
@@ -46,17 +49,85 @@ struct BootSector { // §3.1
 	std::byte reserved[7]; // Reserved
 	std::byte opaque[0x1FE - 0x078]; // §3.1.19: BootCode
 	std::byte boot_sector_signature[2]; // §3.1.20: BootSignature: 0x55 0xAA
+
+	void validate() const;
+
+	constexpr unsigned _pure bytes_per_cluster_shift() const noexcept {
+		return logical_sectors_per_cluster_shift + bytes_per_logical_sector_shift;
+	}
+
+	constexpr size_t _pure bytes_per_logical_sector() const noexcept {
+		return size_t(1) << bytes_per_logical_sector_shift;
+	}
+
+	constexpr size_t _pure bytes_per_cluster() const noexcept {
+		return size_t(1) << this->bytes_per_cluster_shift();
+	}
+
+	constexpr FiniteInterval<off_t> _pure volume_region() const noexcept {
+		return { 0, off_t(+total_logical_sectors) << bytes_per_logical_sector_shift };
+	}
+
+	constexpr FiniteInterval<off_t> _pure boot_region() const noexcept {
+		return { 0, off_t(24) << bytes_per_logical_sector_shift };
+	}
+
+	constexpr FiniteInterval<off_t> _pure fat_region() const noexcept {
+		const off_t begin = off_t(+reserved_logical_sectors) << bytes_per_logical_sector_shift;
+		return { begin, begin + (off_t(+logical_sectors_per_fat) << bytes_per_logical_sector_shift) * (fats - 1) + static_cast<off_t>((2 + off_t(+total_data_clusters)) * sizeof(uint32_t)) };
+	}
+
+	constexpr FiniteInterval<off_t> _pure data_region() const noexcept {
+		const off_t begin = off_t(+data_start_lsn) << bytes_per_logical_sector_shift;
+		return { begin, begin + (off_t(+total_data_clusters) << this->bytes_per_cluster_shift()) };
+	}
+
+	constexpr off_t _pure cluster_offset(uint32_t cluster) const noexcept {
+		assert(cluster >= 2 && cluster - 2 < total_data_clusters);
+		return +data_start_lsn + (off_t(cluster) - 2 << logical_sectors_per_cluster_shift) << bytes_per_logical_sector_shift;
+	}
+
+	constexpr uint32_t _pure cluster_at_offset(off_t offset) const noexcept {
+		assert(this->data_region().contains(offset));
+		return static_cast<uint32_t>(((offset >> bytes_per_logical_sector_shift) - +data_start_lsn >> logical_sectors_per_cluster_shift) + 2);
+	}
+
+	constexpr FiniteInterval<off_t> _pure clusters_to_volume_offsets(const FiniteInterval<uint32_t> &clusters) const noexcept {
+		assert(clusters.lower() >= 2 && clusters.upper() - 2 <= total_data_clusters);
+		return {
+			+data_start_lsn + (off_t(clusters.lower()) - 2 << logical_sectors_per_cluster_shift) << bytes_per_logical_sector_shift,
+			+data_start_lsn + (off_t(clusters.upper()) - 2 << logical_sectors_per_cluster_shift) << bytes_per_logical_sector_shift
+		};
+	}
+
+	constexpr FiniteInterval<uint32_t> _pure clusters_from_volume_offsets_round_inward(const FiniteInterval<off_t> &offsets) const noexcept {
+		assert(this->data_region().contains(offsets));
+		return {
+			static_cast<uint32_t>(2 + ((offsets.lower() + ((off_t(1) << this->bytes_per_cluster_shift()) - 1) >> bytes_per_logical_sector_shift) - +data_start_lsn >> logical_sectors_per_cluster_shift)),
+			static_cast<uint32_t>(2 + ((offsets.upper() >> bytes_per_logical_sector_shift) - +data_start_lsn >> logical_sectors_per_cluster_shift))
+		};
+	}
+
+	constexpr FiniteInterval<uint32_t> _pure clusters_from_volume_offsets_round_outward(const FiniteInterval<off_t> &offsets) const noexcept {
+		assert(this->data_region().contains(offsets));
+		return {
+			static_cast<uint32_t>(2 + ((offsets.lower() >> bytes_per_logical_sector_shift) - +data_start_lsn >> logical_sectors_per_cluster_shift)),
+			static_cast<uint32_t>(2 + ((offsets.upper() + ((off_t(1) << this->bytes_per_cluster_shift()) - 1) >> bytes_per_logical_sector_shift) - +data_start_lsn >> logical_sectors_per_cluster_shift))
+		};
+	}
 };
 static_assert(sizeof(struct BootSector) == 512);
 
 enum TypeImportance : uint8_t { // §6.2.1.2
 	CRITICAL = 0 << 5,
-	BENIGN = 1 << 5
+	BENIGN = 1 << 5,
+	TYPE_IMPORTANCE_MASK = CRITICAL | BENIGN
 };
 
 enum TypeCategory : uint8_t { // §6.2.1.3
 	PRIMARY = 0 << 6,
-	SECONDARY = 1 << 6
+	SECONDARY = 1 << 6,
+	TYPE_CATEGORY_MASK = PRIMARY | SECONDARY
 };
 
 enum InUse : uint8_t { // §6.2.1.4
@@ -98,6 +169,8 @@ struct GenericPrimaryDirectoryEntry { // §6.3
 	std::byte opaque[14]; // CustomDefined
 	le<uint32_t> first_cluster; // §6.3.5: FirstCluster
 	le<uint64_t> data_length; // §6.3.6: DataLength
+
+	void validate_benign() const;
 };
 static_assert(sizeof(struct GenericPrimaryDirectoryEntry) == 32);
 
@@ -113,6 +186,11 @@ struct GenericSecondaryDirectoryEntry { // §6.4
 	std::byte opaque[18]; // CustomDefined
 	le<uint32_t> first_cluster; // §6.4.3: FirstCluster
 	le<uint64_t> data_length; // §6.4.4: DataLength
+
+	void validate_benign() const;
+
+	constexpr bool _pure alloc_possible() const noexcept { return !!(flags & GeneralSecondaryFlags::ALLOC_POSSIBLE); }
+	constexpr bool _pure no_fat_chain() const noexcept { return !!(flags & GeneralSecondaryFlags::NO_FAT_CHAIN); }
 };
 static_assert(sizeof(struct GenericSecondaryDirectoryEntry) == 32);
 
@@ -127,6 +205,11 @@ struct AllocationBitmapDirectoryEntry { // §7.1
 	std::byte reserved[18]; // Reserved
 	le<uint32_t> first_cluster; // §7.1.3: FirstCluster
 	le<uint64_t> data_length; // §7.1.4: DataLength
+
+	void validate() const;
+
+	constexpr bool _const alloc_possible() const noexcept { return true; }
+	constexpr bool _const no_fat_chain() const noexcept { return false; }
 };
 static_assert(sizeof(struct AllocationBitmapDirectoryEntry) == 32);
 
@@ -137,6 +220,11 @@ struct UpcaseTableDirectoryEntry { // §7.2
 	std::byte reserved2[12]; // Reserved2
 	le<uint32_t> first_cluster; // §7.2.3: FirstCluster
 	le<uint64_t> data_length; // §7.2.4: DataLength
+
+	void validate() const;
+
+	constexpr bool _const alloc_possible() const noexcept { return true; }
+	constexpr bool _const no_fat_chain() const noexcept { return false; }
 };
 static_assert(sizeof(struct UpcaseTableDirectoryEntry) == 32);
 
@@ -145,6 +233,11 @@ struct VolumeLabelDirectoryEntry { // §7.3
 	uint8_t char_count; // §7.3.2: CharacterCount
 	le<char16_t> volume_label[11]; // §7.3.3: VolumeLabel
 	std::byte reserved[8]; // Reserved
+
+	void validate() const;
+
+	constexpr bool _const alloc_possible() const noexcept { return false; }
+	constexpr bool _const no_fat_chain() const noexcept { return false; }
 };
 static_assert(sizeof(struct VolumeLabelDirectoryEntry) == 32);
 
@@ -190,6 +283,11 @@ struct FileDirectoryEntry { // §7.4
 	uint8_t modify_utc_offset; // §7.4.6: LastModifiedUtcOffset
 	uint8_t access_utc_offset; // §7.4.7: LastAccessedUtcOffset
 	std::byte reserved2[7]; // Reserved2
+
+	void validate() const;
+
+	constexpr bool _const alloc_possible() const noexcept { return false; }
+	constexpr bool _const no_fat_chain() const noexcept { return false; }
 };
 static_assert(sizeof(struct FileDirectoryEntry) == 32);
 
@@ -200,6 +298,11 @@ struct VolumeGUIDDirectoryEntry { // §7.5
 	le<GeneralPrimaryFlags> flags; // §7.5.4: GeneralPrimaryFlags
 	std::array<std::byte, 16> volume_guid; // §7.5.5: VolumeGuid
 	std::byte reserved[10]; // Reserved
+
+	void validate() const;
+
+	constexpr bool _pure alloc_possible() const noexcept { return !!(flags & GeneralPrimaryFlags::ALLOC_POSSIBLE); }
+	constexpr bool _pure no_fat_chain() const noexcept { return !!(flags & GeneralPrimaryFlags::NO_FAT_CHAIN); }
 };
 static_assert(sizeof(struct VolumeGUIDDirectoryEntry) == 32);
 
@@ -214,6 +317,11 @@ struct StreamExtensionDirectoryEntry { // §7.6
 	std::byte reserved3[4]; // Reserved3
 	le<uint32_t> first_cluster; // §7.6.6: FirstCluster
 	le<uint64_t> data_length; // §7.6.7: DataLength
+
+	void validate() const;
+
+	constexpr bool _pure alloc_possible() const noexcept { return !!(flags & GeneralSecondaryFlags::ALLOC_POSSIBLE); }
+	constexpr bool _pure no_fat_chain() const noexcept { return !!(flags & GeneralSecondaryFlags::NO_FAT_CHAIN); }
 };
 static_assert(sizeof(struct StreamExtensionDirectoryEntry) == 32);
 
@@ -221,6 +329,11 @@ struct FileNameDirectoryEntry { // §7.7
 	EntryType entry_type; // §7.7.1: EntryType: FILE_NAME
 	GeneralSecondaryFlags flags; // §7.7.2: GeneralSecondaryFlags
 	le<char16_t> file_name[15]; // §7.7.3: FileName
+
+	void validate() const;
+
+	constexpr bool _pure alloc_possible() const noexcept { return !!(flags & GeneralSecondaryFlags::ALLOC_POSSIBLE); }
+	constexpr bool _pure no_fat_chain() const noexcept { return !!(flags & GeneralSecondaryFlags::NO_FAT_CHAIN); }
 };
 static_assert(sizeof(struct FileNameDirectoryEntry) == 32);
 
@@ -229,6 +342,11 @@ struct VendorExtensionDirectoryEntry { // §7.8
 	GeneralSecondaryFlags flags; // §7.8.2: GeneralSecondaryFlags
 	std::array<std::byte, 16> vendor_guid; // §7.8.3: VendorGuid
 	std::byte opaque[14]; // VendorDefined
+
+	void validate() const;
+
+	constexpr bool _pure alloc_possible() const noexcept { return !!(flags & GeneralSecondaryFlags::ALLOC_POSSIBLE); }
+	constexpr bool _pure no_fat_chain() const noexcept { return !!(flags & GeneralSecondaryFlags::NO_FAT_CHAIN); }
 };
 static_assert(sizeof(struct VendorExtensionDirectoryEntry) == 32);
 
@@ -239,6 +357,11 @@ struct VendorAllocationDirectoryEntry { // §7.9
 	std::byte opaque[2]; // VendorDefined
 	le<uint32_t> first_cluster; // §7.9.4: FirstCluster
 	le<uint64_t> data_length; // §7.9.5: DataLength
+
+	void validate() const;
+
+	constexpr bool _pure alloc_possible() const noexcept { return !!(flags & GeneralSecondaryFlags::ALLOC_POSSIBLE); }
+	constexpr bool _pure no_fat_chain() const noexcept { return !!(flags & GeneralSecondaryFlags::NO_FAT_CHAIN); }
 };
 static_assert(sizeof(struct VendorAllocationDirectoryEntry) == 32);
 
@@ -255,36 +378,59 @@ union DirectoryEntry {
 	struct FileNameDirectoryEntry file_name;
 	struct VendorExtensionDirectoryEntry vendor_extension;
 	struct VendorAllocationDirectoryEntry vendor_alloc;
+
+	void validate() const;
+
+	bool _pure alloc_possible() const noexcept;
+	bool _pure no_fat_chain() const noexcept;
+	uint32_t _pure first_cluster() const noexcept;
+	uint64_t _pure data_length() const noexcept;
 };
 static_assert(sizeof(union DirectoryEntry) == 32);
 
 
-template <typename T, typename Itr>
-[[nodiscard]] static inline auto _pure checksum(T checksum, Itr begin, Itr end) noexcept(noexcept(static_cast<T>(*begin++)))
-	-> std::enable_if_t<std::is_integral_v<T> && std::is_unsigned_v<T>, decltype(static_cast<T>(*begin++))>
-{
-	while (begin != end) {
-		checksum = static_cast<T>(std::rotr(checksum, 1) + static_cast<T>(*begin++));
-	}
-	return checksum;
-}
+struct DirectoryEntrySet {
+	union DirectoryEntry primary;
+	std::vector<union DirectoryEntry> secondaries;
+
+	void validate(const struct BootSector &bs, bool in_root_dir) const;
+
+	std::u16string _pure file_name() const;
+};
 
 
-class ClusterChainIO : public Readable<ClusterChainIO>, public Writable<ClusterChainIO> {
+uint32_t _pure boot_checksum(std::span<const std::byte> boot_region) noexcept; // §3.4
+uint16_t _pure entry_set_checksum(const struct GenericPrimaryDirectoryEntry &primary, std::span<const DirectoryEntry> secondaries) noexcept; // §6.3.3
+uint32_t _pure table_checksum(std::span<const std::byte> table) noexcept; // §7.2.2
+uint16_t _pure name_hash(std::span<const le<char16_t>> file_name) noexcept; // §7.6.4
+
+
+class ClusterChainExtentIterator {
 public:
-	FileDescriptor &dev_fd;
-	const struct BootSector &bs;
-	const le<uint32_t> * const fat;
+	using iterator_category = std::forward_iterator_tag;
+	using value_type = FiniteInterval<uint32_t>;
+	using pointer = const value_type *;
+	using reference = const value_type &;
+public:
+	std::span<const le<uint32_t>> fat;
 private:
-	uint32_t cluster;
-	uint32_t cluster_position;
+	value_type extent;
+	uint32_t next_cluster;
 public:
-	explicit ClusterChainIO(FileDescriptor &dev_fd, const struct BootSector &bs, const le<uint32_t> *fat, uint32_t starting_cluster, uint64_t starting_position = 0);
+	constexpr ClusterChainExtentIterator() noexcept : fat(), extent(~uint32_t(), ~uint32_t()), next_cluster() { }
+	explicit ClusterChainExtentIterator(std::span<const le<uint32_t>> fat, uint32_t starting_cluster) noexcept
+		: fat(fat), next_cluster(starting_cluster) { this->scan_extent(); }
 public:
-	_nodiscard ssize_t read(void *buf, size_t n);
-	using Readable::read;
-	_nodiscard size_t write(const void *buf, size_t n);
-	using Writable::write;
+	constexpr reference operator*() const noexcept { return extent; }
+	constexpr pointer operator->() const noexcept { return &extent; }
+	ClusterChainExtentIterator & operator++() { return this->scan_extent(), *this; }
+	ClusterChainExtentIterator operator++(int) { auto ret = *this; ++*this; return ret; }
+public:
+	friend constexpr bool _pure operator==(const ClusterChainExtentIterator &lhs, const ClusterChainExtentIterator &rhs) noexcept {
+		return lhs.extent == rhs.extent;
+	}
+private:
+	void scan_extent();
 };
 
 
@@ -299,11 +445,166 @@ public:
 		source(source), buffer(std::forward<Args>(args)...) { }
 public:
 	_nodiscard const union DirectoryEntry * next_entry();
+	_nodiscard DirectoryEntrySet next_entry_set();
 };
+
+
+class FileSystem {
+
+public:
+	FileDescriptor dev_fd;
+	off_t bs_offset;
+	std::span<le<uint32_t>> fat;
+
+private:
+	std::unique_ptr<struct BootSector> bs;
+	FileDescriptor::MemoryMapping fat_mapping;
+
+public:
+	constexpr FileSystem() noexcept { }
+
+	explicit FileSystem(FileDescriptor dev_fd, off_t bs_offset = 0);
+
+public:
+	void attach(FileDescriptor dev_fd, off_t bs_offset = 0) {
+		*this = FileSystem(std::move(dev_fd), bs_offset);
+	}
+
+	void detach() {
+		*this = { };
+	}
+
+	constexpr const struct BootSector & _pure boot_sector() const noexcept {
+		return *bs;
+	}
+
+	constexpr FiniteInterval<off_t> _pure volume_region() const noexcept {
+		return bs->volume_region() + bs_offset;
+	}
+
+	constexpr FiniteInterval<off_t> _pure boot_region() const noexcept {
+		return bs->boot_region() + bs_offset;
+	}
+
+	constexpr FiniteInterval<off_t> _pure fat_region() const noexcept {
+		return bs->fat_region() + bs_offset;
+	}
+
+	constexpr FiniteInterval<off_t> _pure data_region() const noexcept {
+		return bs->data_region() + bs_offset;
+	}
+
+	constexpr off_t _pure cluster_offset(uint32_t cluster) const noexcept {
+		return bs->cluster_offset(cluster) + bs_offset;
+	}
+
+	constexpr uint32_t _pure cluster_at_offset(off_t offset) const noexcept {
+		return bs->cluster_at_offset(offset - bs_offset);
+	}
+
+	constexpr FiniteInterval<off_t> _pure clusters_to_volume_offsets(const FiniteInterval<uint32_t> &clusters) const noexcept {
+		return bs->clusters_to_volume_offsets(clusters) + bs_offset;
+	}
+
+	constexpr FiniteInterval<uint32_t> _pure clusters_from_volume_offsets_round_inward(const FiniteInterval<off_t> &offsets) const noexcept {
+		return bs->clusters_from_volume_offsets_round_inward(offsets - bs_offset);
+	}
+
+	constexpr FiniteInterval<uint32_t> _pure clusters_from_volume_offsets_round_outward(const FiniteInterval<off_t> &offsets) const noexcept {
+		return bs->clusters_from_volume_offsets_round_outward(offsets - bs_offset);
+	}
+
+	constexpr uint32_t _pure length_in_clusters(uint64_t length) const noexcept {
+		const unsigned bytes_per_cluster_shift = bs->bytes_per_cluster_shift();
+		return narrow_check<uint32_t>(length + ((uint64_t(1) << bytes_per_cluster_shift) - 1) >> bytes_per_cluster_shift);
+	}
+
+	void for_each_extent(const DirectoryEntry &entry, std::invocable<ClusterChainExtentIterator::reference> auto visit) {
+		if (uint32_t cluster; entry.alloc_possible() && (cluster = entry.first_cluster())) {
+			if (entry.no_fat_chain()) {
+				std::invoke(visit, FiniteInterval(cluster, cluster + this->length_in_clusters(entry.data_length())));
+			}
+			else {
+				for (ClusterChainExtentIterator itr(fat, cluster); itr != ClusterChainExtentIterator{}; ++itr) {
+					std::invoke(visit, *itr);
+				}
+			}
+		}
+	}
+
+	void for_each_root_dir_entry_set(std::invocable<DirectoryEntrySet &&> auto visit);
+
+	void for_each_dir_entry_set(const StreamExtensionDirectoryEntry &parent, std::invocable<DirectoryEntrySet &&> auto visit);
+
+	_nodiscard FileDescriptor::MemoryMapping mmap_data(const DirectoryEntry &entry, int prot = PROT_READ);
+
+};
+
+
+class ExtentIO : public Readable<ExtentIO>, public Writable<ExtentIO> {
+public:
+	FileDescriptor &fd;
+	FiniteInterval<off_t> extent;
+public:
+	explicit ExtentIO(FileDescriptor &fd, FiniteInterval<off_t> extent) : fd(fd), extent(extent) { }
+public:
+	_nodiscard ssize_t read(void *buf, size_t n);
+	using Readable::read;
+	_nodiscard size_t write(const void *buf, size_t n);
+	using Writable::write;
+};
+
+
+class ClusterChainIO : public Readable<ClusterChainIO>, public Writable<ClusterChainIO> {
+public:
+	FileSystem &fs;
+	ExtentIO extent_io;
+	ClusterChainExtentIterator extent_itr;
+public:
+	explicit ClusterChainIO(FileSystem &fs, uint32_t starting_cluster, off_t starting_position = 0);
+public:
+	_nodiscard ssize_t read(void *buf, size_t n);
+	using Readable::read;
+	_nodiscard size_t write(const void *buf, size_t n);
+	using Writable::write;
+private:
+	void ensure_extent();
+};
+
+
+void FileSystem::for_each_root_dir_entry_set(std::invocable<DirectoryEntrySet &&> auto visit) {
+	InputSource<ClusterChainIO> root_dir_input(*this, +bs->root_dir_start_cluster);
+	Directory root_dir(root_dir_input, bs->bytes_per_cluster());
+	for (DirectoryEntrySet entry_set; (entry_set = root_dir.next_entry_set()).primary.generic.entry_type;) {
+		entry_set.validate(*bs, true);
+		if (!if_void(true, visit, std::move(entry_set))) {
+			break;
+		}
+	}
+}
+
+void FileSystem::for_each_dir_entry_set(const StreamExtensionDirectoryEntry &parent, std::invocable<DirectoryEntrySet &&> auto visit) {
+	Source &&dir_input = parent.no_fat_chain() ?
+		static_cast<Source &&>(InputSource<ExtentIO>(dev_fd, ({
+			auto const begin = this->cluster_offset(+parent.first_cluster);
+			FiniteInterval(begin, begin + narrow_check<off_t>(+parent.valid_data_length));
+		}))) :
+		static_cast<Source &&>(InputSource<ClusterChainIO>(*this, parent.first_cluster));
+	Directory dir(dir_input, bs->bytes_per_cluster());
+	for (DirectoryEntrySet entry_set; (entry_set = dir.next_entry_set()).primary.generic.entry_type;) {
+		entry_set.validate(*bs, false);
+		if (!if_void(true, visit, std::move(entry_set))) {
+			break;
+		}
+	}
+}
 
 
 } // namespace exfat
 
+
+extern template class Readable<exfat::ExtentIO>;
+extern template class Writable<exfat::ExtentIO>;
 
 extern template class Readable<exfat::ClusterChainIO>;
 extern template class Writable<exfat::ClusterChainIO>;
