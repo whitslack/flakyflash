@@ -26,17 +26,6 @@
 #include "exfat.h"
 
 
-#if __cpp_lib_constexpr_functional < 201907L
-namespace std {
-	struct __is_transparent;
-	struct identity {
-		using is_transparent = __is_transparent;
-		template <typename T> constexpr T && operator()(T &&t) const noexcept { return std::forward<T>(t); }
-	};
-}
-#endif
-
-
 struct BootSector {
 
 #pragma pack(push, 1)
@@ -912,7 +901,7 @@ restart_action:
 					}
 					break;
 				case Action::ZEROOUT:
-					if (!buf1_valid || std::any_of(buf1, buf1 + chunk_size, std::identity { })) {
+					if (!buf1_valid || std::any_of(buf1, buf1 + chunk_size, &std::to_integer<unsigned>)) {
 						try {
 							uint64_t span[2] = { static_cast<uint64_t>(offset), chunk_size };
 							fd.ioctl(BLKZEROOUT, span);
