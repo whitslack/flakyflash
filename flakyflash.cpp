@@ -366,7 +366,7 @@ int main(int argc, char *argv[]) {
 				"\treadzeros: read cluster; mark bad if not zeroed\n"
 				"\tf3write: fill cluster with reproducible data\n"
 				"\t         (elided if a previous \"read\" found cluster already correct)\n"
-				"\tf3read: read cluster; mark bad if subtly changed\n"
+				"\tf3read: read cluster; mark bad if incorrect\n"
 				"\tsecdiscard: issue BLKSECDISCARD ioctl on cluster\n"
 				"\tdiscard: issue BLKDISCARD ioctl on cluster\n"
 				"\ttrash: fill cluster with pseudorandom garbage\n"
@@ -971,7 +971,7 @@ restart_action:
 								else {
 									std::clog << "\rcorrupted";
 								}
-								std::clog << " cluster #" << cluster << " at offset " << std::hex << offset + o << std::dec << std::endl;
+								mark("", cluster, offset + o, 1);
 							}
 							else {
 								mark("\rflaky", cluster, offset + o, 1);
