@@ -50,7 +50,7 @@ void BootSector::validate() const {
 	if (jump_instruction[0] != std::byte { 0xEB } || jump_instruction[1] != std::byte { 0x76 } || jump_instruction[2] != std::byte { 0x90 }) {
 		throw std::runtime_error("invalid JumpBoot");
 	}
-	if (std::any_of(std::begin(must_be_zero), std::end(must_be_zero), std::identity{})) {
+	if (std::any_of(std::begin(must_be_zero), std::end(must_be_zero), &std::to_integer<unsigned>)) {
 		throw std::runtime_error("MustBeZero bytes are not all zero");
 	}
 	if (bytes_per_logical_sector_shift < 9 || bytes_per_logical_sector_shift > 12) {
@@ -153,7 +153,7 @@ void VolumeGUIDDirectoryEntry::validate() const {
 	if (!!(flags & (GeneralPrimaryFlags::ALLOC_POSSIBLE | GeneralPrimaryFlags::NO_FAT_CHAIN))) {
 		throw std::runtime_error("invalid GeneralPrimaryFlags in Volume GUID DirectoryEntry");
 	}
-	if (!std::any_of(volume_guid.begin(), volume_guid.end(), std::identity{})) {
+	if (std::none_of(volume_guid.begin(), volume_guid.end(), &std::to_integer<unsigned>)) {
 		throw std::runtime_error("invalid VolumeGuid in Volume GUID DirectoryEntry");
 	}
 }
@@ -186,7 +186,7 @@ void VendorExtensionDirectoryEntry::validate() const {
 	if (!!(flags & (GeneralSecondaryFlags::ALLOC_POSSIBLE | GeneralSecondaryFlags::NO_FAT_CHAIN))) {
 		throw std::runtime_error("invalid GeneralSecondaryFlags in Vendor Extension DirectoryEntry");
 	}
-	if (!std::any_of(vendor_guid.begin(), vendor_guid.end(), std::identity{})) {
+	if (std::none_of(vendor_guid.begin(), vendor_guid.end(), &std::to_integer<unsigned>)) {
 		throw std::runtime_error("invalid VendorGuid in Vendor Extension DirectoryEntry");
 	}
 }
@@ -195,7 +195,7 @@ void VendorAllocationDirectoryEntry::validate() const {
 	if (!(flags & GeneralSecondaryFlags::ALLOC_POSSIBLE)) {
 		throw std::runtime_error("invalid GeneralSecondaryFlags in Vendor Allocation DirectoryEntry");
 	}
-	if (!std::any_of(vendor_guid.begin(), vendor_guid.end(), std::identity{})) {
+	if (std::none_of(vendor_guid.begin(), vendor_guid.end(), &std::to_integer<unsigned>)) {
 		throw std::runtime_error("invalid VendorGuid in Vendor Allocation DirectoryEntry");
 	}
 	if (!!(flags & GeneralSecondaryFlags::NO_FAT_CHAIN) && !first_cluster || first_cluster == 1) {
