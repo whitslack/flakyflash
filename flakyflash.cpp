@@ -373,7 +373,7 @@ int main(int argc, char *argv[]) {
 		free_clusters_option.args.back().drop_destructive_actions(free_clusters_option.long_form);
 	}
 
-	FileDescriptor fd(argv[1], (dry_run_option ? O_RDONLY : O_RDWR) | O_EXCL | O_DIRECT | O_CLOEXEC);
+	FileDescriptor fd(argv[1], (dry_run_option ? O_RDONLY : O_RDWR) | O_EXCL | O_CLOEXEC);
 
 	auto const bs = new(std::align_val_t(page_size)) struct BootSector;
 	fd.pread_fully(bs, sizeof *bs, 0);
@@ -393,10 +393,7 @@ int main(int argc, char *argv[]) {
 			throw std::runtime_error("file system is NTFS");
 		}
 		if (std::memcmp(bs->oem_name, "EXFAT   ", 8) == 0) {
-			auto flags = fd.fcntl(F_GETFL);
-			fd.fcntl(F_SETFL, flags & ~O_DIRECT);
 			exfat = new exfat::FileSystem(fd.dup());
-			fd.fcntl(F_SETFL, flags);
 			auto const &bs = exfat->boot_sector();
 			total_logical_sectors = +bs.total_logical_sectors;
 			reserved_logical_sectors = +bs.reserved_logical_sectors;
@@ -803,6 +800,9 @@ int main(int argc, char *argv[]) {
 		// swallow; don't align cluster I/O
 	}
 
+	// switch to direct mode for bulk access to avoid polluting kernel's block cache
+	fd.fcntl(F_SETFL, fd.fcntl(F_GETFL) | O_DIRECT);
+
 	uint32_t marked_bad = 0, marked_free = 0, zeroed_out = 0, discarded = 0, trashed = 0, misplaced = 0;
 	auto const buf1 = new(std::align_val_t(page_size)) std::byte[size_t(1) << buf_size_shift];
 	auto const buf2 = new(std::align_val_t(page_size)) std::byte[size_t(1) << buf_size_shift];
@@ -1033,6 +1033,10 @@ next_chunk:
 	}
 	std::cout << std::flush;
 	std::clog << "\r\033[K";
+
+	// switch back to buffered mode for finalization
+	fd.fcntl(F_SETFL, fd.fcntl(F_GETFL) & ~O_DIRECT);
+
 	if ((marked_bad || marked_free) && !dry_run_option) {
 		for (uint32_t cluster = 2; cluster <= max_cluster; ++cluster) {
 			if (get_fat_entry(fat, cluster) == 1) {
