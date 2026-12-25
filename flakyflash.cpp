@@ -728,7 +728,7 @@ int main(int argc, char *argv[]) {
 					auto &vl = entry->volume_label;
 					if (verbose_option) {
 						std::clog <<
-								"volume_label = " << std::quoted(to_string(std::u16string { vl.volume_label, vl.volume_label + vl.char_count })) << '\n';
+								"volume_label = " << std::quoted(to_string(std::u16string(std::from_range, std::span(vl.volume_label, vl.char_count) | std::views::transform(&le<char16_t>::operator+)))) << '\n';
 					}
 					break;
 				}

@@ -427,7 +427,7 @@ std::u16string DirectoryEntrySet::file_name() const {
 	file_name.reserve(name_length);
 	while (++itr != secondaries.end()) {
 		assert(itr->generic.entry_type == FILE_NAME);
-		file_name.append(std::begin(itr->file_name.file_name), std::begin(itr->file_name.file_name) + std::min<size_t>(name_length - file_name.size(), 15));
+		file_name.append_range(std::span(itr->file_name.file_name, std::min<size_t>(name_length - file_name.size(), 15)) | std::views::transform(&le<char16_t>::operator+));
 	}
 	return file_name;
 }

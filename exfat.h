@@ -589,7 +589,7 @@ void FileSystem::for_each_dir_entry_set(const StreamExtensionDirectoryEntry &par
 			auto const begin = this->cluster_offset(+parent.first_cluster);
 			FiniteInterval(begin, begin + narrow_check<off_t>(+parent.valid_data_length));
 		}))) :
-		static_cast<Source &&>(InputSource<ClusterChainIO>(*this, parent.first_cluster));
+		static_cast<Source &&>(InputSource<ClusterChainIO>(*this, +parent.first_cluster));
 	Directory dir(dir_input, bs->bytes_per_cluster());
 	for (DirectoryEntrySet entry_set; (entry_set = dir.next_entry_set()).primary.generic.entry_type;) {
 		entry_set.validate(*bs, false);
